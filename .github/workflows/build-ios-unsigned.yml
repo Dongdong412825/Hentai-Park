@@ -1,0 +1,31 @@
+name: Build unsigned iOS IPA (Apple native)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/web/.nvmrc
+      - run: node tools/platform_build.mjs metadata
+      - name: Build Apple applications
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+          npm install --global pnpm@10.33.2
+          pnpm --dir clients/web install --frozen-lockfile
+          python3 tools/build_apple_core.py
+          bash tools/package_apple.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distribution-apple
+          path: test/distribution/*
+          if-no-files-found: ignore
+          retention-days: 7
