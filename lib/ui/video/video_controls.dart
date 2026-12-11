@@ -50,6 +50,8 @@ class VideoControls extends StatelessWidget {
     this.onChatArea,
     this.backgroundPlayback = false,
     this.onToggleBackground,
+    this.zhSubtitleEnabled = false,
+    this.onToggleZhSubtitle,
   });
   final VideoPlayerValue value;
 
@@ -81,6 +83,8 @@ class VideoControls extends StatelessWidget {
   final VoidCallback? onChatArea;
   final bool backgroundPlayback;
   final VoidCallback? onToggleBackground;
+  final bool zhSubtitleEnabled;
+  final VoidCallback? onToggleZhSubtitle;
 
   @override
   Widget build(BuildContext context) {
@@ -340,6 +344,21 @@ class VideoControls extends StatelessWidget {
                                             ),
                                     ),
                                   ),
+                                  if (onToggleZhSubtitle != null)
+                                    IconButton(
+                                      tooltip: tr(
+                                        zhSubtitleEnabled
+                                            ? '关闭中文字幕'
+                                            : '开启中文字幕',
+                                      ),
+                                      onPressed: onToggleZhSubtitle,
+                                      color: zhSubtitleEnabled
+                                          ? Colors.lightGreenAccent
+                                          : fg,
+                                      icon: const Icon(
+                                        Icons.translate_rounded,
+                                      ),
+                                    ),
                                   if (onToggleChat != null)
                                     IconButton(
                                       tooltip: tr(

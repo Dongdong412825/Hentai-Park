@@ -65,6 +65,48 @@ class PlatformBridge {
     }
   }
 
+  /// 中文字幕翻译开关（iOS 原生 OCR + 苹果离线翻译）。返回系统是否支持。
+  static Future<bool> setZhSubtitleTranslate(
+    bool enabled, {
+    bool fullscreen = false,
+  }) async {
+    if (!Platform.isIOS) return false;
+    try {
+      return await _channel.invokeMethod<bool>('zhSubtitleSetEnabled', {
+            'enabled': enabled,
+            'fullscreen': fullscreen,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> setZhSubtitleFullscreen(bool fullscreen) async {
+    if (!Platform.isIOS) return;
+    try {
+      await _channel.invokeMethod<void>('zhSubtitleSetFullscreen', fullscreen);
+    } catch (_) {}
+  }
+
+  /// 外挂字幕文本直译（苹果离线翻译），失败返回 null 保留原文。
+  static Future<String?> translateZhSubtitle(String text) async {
+    if (!Platform.isIOS) return null;
+    try {
+      return await _channel.invokeMethod<String>('zhSubtitleTranslate', text);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 外挂字幕在显示时暂停 OCR，避免双行字幕打架。
+  static Future<void> setZhSubtitleExternalActive(bool active) async {
+    if (!Platform.isIOS) return;
+    try {
+      await _channel.invokeMethod<void>('zhSubtitleExternalActive', active);
+    } catch (_) {}
+  }
+
   static Future<void> stopVoicePlayback(String id) async {
     if (!Platform.isAndroid && !Platform.isIOS) return;
     try {

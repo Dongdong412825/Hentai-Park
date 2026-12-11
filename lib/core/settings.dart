@@ -994,6 +994,10 @@ class AppSettings extends ChangeNotifier {
   bool get autoTranslateContent => _get('autoTranslateContent', false);
   set autoTranslateContent(bool value) => _set('autoTranslateContent', value);
 
+  /// 中文字幕翻译（苹果离线翻译，iOS 18+），默认关。
+  bool get zhSubtitleTranslate => _get('zhSubtitleTranslate', false);
+  set zhSubtitleTranslate(bool value) => _set('zhSubtitleTranslate', value);
+
   String get translateEngine => _get('translateEngine', 'google');
   set translateEngine(String v) => _set('translateEngine', v);
 

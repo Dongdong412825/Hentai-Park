@@ -107,6 +107,7 @@ class _VideoPageState extends State<VideoPage>
   ModalRoute<dynamic>? _route;
   LiveChatSession? _liveChat;
   bool _chatEnabled = true;
+  bool _zhSubtitle = AppSettings.instance.zhSubtitleTranslate;
   TemporaryPlaybackSpeed? _temporarySpeed;
   final String _voiceLease =
       '${DateTime.now().microsecondsSinceEpoch}-${Object().hashCode}';
@@ -167,6 +168,9 @@ class _VideoPageState extends State<VideoPage>
     });
     unawaited(_readLevels());
     _session.init();
+    if (_zhSubtitle) {
+      unawaited(PlatformBridge.setZhSubtitleTranslate(true));
+    }
     _syncWakelock();
     if (_isVoice && AppSettings.instance.voiceBackgroundPlayback) {
       _onVoicePreferenceChanged();
@@ -313,6 +317,7 @@ class _VideoPageState extends State<VideoPage>
 
   @override
   void dispose() {
+    unawaited(PlatformBridge.setZhSubtitleTranslate(false));
     _voiceDisposed = true;
     _voiceControlSub?.cancel();
     _voicePreference.removeListener(_onVoicePreferenceChanged);
@@ -583,6 +588,9 @@ class _VideoPageState extends State<VideoPage>
       _displayMode = mode;
       _controls = true;
     });
+    unawaited(
+      PlatformBridge.setZhSubtitleFullscreen(mode != VideoDisplayMode.inline),
+    );
     await _updateScreen(mode);
     _scheduleHide();
   }
@@ -695,6 +703,21 @@ class _VideoPageState extends State<VideoPage>
     _queueSpeed(temporary.release());
   }
 
+  Future<void> _toggleZhSubtitle() async {
+    final next = !_zhSubtitle;
+    final supported = await PlatformBridge.setZhSubtitleTranslate(
+      next,
+      fullscreen: _fullscreen,
+    );
+    if (!mounted) return;
+    if (next && !supported) {
+      context.toast(tr('中文字幕翻译需要 iOS 18 以上系统'));
+      return;
+    }
+    setState(() => _zhSubtitle = next);
+    AppSettings.instance.zhSubtitleTranslate = next;
+  }
+
   Widget _controlsLayer(VideoPlayerValue value, Widget progress) =>
       VideoControls(
         progress: _session.isLive ? null : progress,
@@ -727,6 +750,8 @@ class _VideoPageState extends State<VideoPage>
         onNext: _episodeIndex < _episodes.length - 1
             ? () => _session.selectEpisode(_episodes[_episodeIndex + 1])
             : widget.onQueueNext,
+        zhSubtitleEnabled: _zhSubtitle,
+        onToggleZhSubtitle: _toggleZhSubtitle,
         backgroundPlayback: AppSettings.instance.voiceBackgroundPlayback,
         onToggleBackground: _isVoice
             ? () => AppSettings.instance.voiceBackgroundPlayback =

@@ -1,0 +1,45 @@
+name: Build iOS unsigned IPA (zh subtitle)
+on:
+  workflow_dispatch:
+  push:
+    branches: [zh-subtitle-0.15.6]
+permissions:
+  contents: read
+concurrency:
+  group: ios-unsigned-zhsub-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 55
+    defaults:
+      run: {shell: bash}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - uses: subosito/flutter-action@v2
+        with: {channel: stable, flutter-version: '3.47.7', cache: true}
+      - uses: maxim-lobanov/setup-xcode@v1
+        with: {xcode-version: latest-stable}
+      - run: flutter pub get
+      - run: node tools/platform_build.mjs metadata
+      - name: Build unsigned iOS app
+        run: |
+          plutil -lint ios/Runner.xcodeproj/project.pbxproj ios/Runner/Info.plist
+          flutter build ios --release --no-codesign
+      - name: Package unsigned IPA
+        run: |
+          APP='build/ios/iphoneos/Runner.app'
+          lipo "$APP/Runner" -verify_arch arm64
+          rm -rf Payload HentaiPark-0.15.6-88-zhsub-ios-arm64-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry HentaiPark-0.15.6-88-zhsub-ios-arm64-unsigned.ipa Payload
+          ls -lh HentaiPark-0.15.6-88-zhsub-ios-arm64-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HentaiPark-0.15.6-88-zhsub-ios-arm64-unsigned
+          path: HentaiPark-0.15.6-88-zhsub-ios-arm64-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7

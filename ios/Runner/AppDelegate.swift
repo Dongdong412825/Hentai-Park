@@ -345,6 +345,26 @@ private final class ParkPlatform: NSObject {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
       }
       result(nil)
+    case "zhSubtitleSetEnabled":
+      let args = call.arguments as? [String: Any] ?? [:]
+      let enabled = args["enabled"] as? Bool ?? false
+      let fullscreen = args["fullscreen"] as? Bool ?? false
+      DispatchQueue.main.async {
+        result(ZhSubtitleController.shared.setEnabled(enabled, fullscreen: fullscreen))
+      }
+    case "zhSubtitleSetFullscreen":
+      ZhSubtitleController.shared.setFullscreen(call.arguments as? Bool ?? false)
+      result(nil)
+    case "zhSubtitleExternalActive":
+      ZhSubtitleController.shared.setExternalActive(call.arguments as? Bool ?? false)
+      result(nil)
+    case "zhSubtitleTranslate":
+      let text = call.arguments as? String ?? ""
+      DispatchQueue.main.async {
+        ZhSubtitleController.shared.translate(text) { translated in
+          result(translated)
+        }
+      }
     default: result(FlutterMethodNotImplemented)
     }
   }
@@ -514,3 +534,404 @@ private final class BarRegionView: UIView {
     setNeedsLayout()
   }
 }
+
+// MARK: - 中文字幕翻译（OCR 烧录字幕 / 外挂字幕文本 -> 苹果离线翻译）
+// 不联网、不跑 AI。iOS 18+ Translation 框架离线译简体中文；低于 18 明确提示。
+import SwiftUI
+import Vision
+import NaturalLanguage
+#if canImport(Translation)
+import Translation
+#endif
+
+final class ZhSubtitleController: ObservableObject {
+  static let shared = ZhSubtitleController()
+  @Published var pending: (id: Int, text: String, source: String)?
+  private var queue: [(id: Int, text: String, source: String)] = []
+  private var completions: [Int: [(String?) -> Void]] = [:]
+  private var cache: [String: String] = [:]
+  private var cacheOrder: [String] = []
+  private var nextID = 0
+  private(set) var enabled = false
+  private var fullscreen = false
+  private var externalActive = false
+  private var timer: Timer?
+  private var ocrBusy = false
+  private var lastCandidate = ""
+  private var lastSeen = Date.distantPast
+  private var lastFailure = Date.distantPast
+  private var overlay: UILabel?
+  private var host: UIViewController?
+
+  static var supported: Bool {
+    if #available(iOS 18.0, *) { return true }
+    return false
+  }
+
+  func setEnabled(_ on: Bool, fullscreen: Bool) -> Bool {
+    self.fullscreen = fullscreen
+    guard ZhSubtitleController.supported else {
+      if on { showStatus("中文字幕翻译需要 iOS 18 以上系统（苹果离线翻译）") }
+      return false
+    }
+    enabled = on
+    if on {
+      installHostIfNeeded()
+      showStatus("中文字幕已开，首次使用请确认下载离线语言包")
+      prepareLanguages(["ja", "en"])
+      startTimer()
+    } else {
+      stopTimer()
+      hideOverlay()
+      clearQueue()
+    }
+    return true
+  }
+
+  func setFullscreen(_ value: Bool) { fullscreen = value }
+  func setExternalActive(_ value: Bool) {
+    externalActive = value
+    if value { hideOverlay() }
+  }
+
+  func disableForPageExit() {
+    enabled = false
+    stopTimer()
+    hideOverlay()
+    clearQueue()
+  }
+
+  // MARK: 翻译队列（OCR 与外挂字幕共用）
+  func translate(_ text: String, completion: @escaping (String?) -> Void) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { completion(nil); return }
+    if ZhSubtitleController.isMostlyChinese(trimmed) { completion(trimmed); return }
+    guard ZhSubtitleController.supported else { completion(nil); return }
+    installHostIfNeeded()
+    let key = ZhSubtitleController.normalize(trimmed)
+    if let cached = cache[key] { completion(cached); return }
+    if let existing = queue.first(where: { ZhSubtitleController.normalize($0.text) == key }) {
+      completions[existing.id, default: []].append(completion)
+      return
+    }
+    nextID += 1
+    let request = (id: nextID, text: trimmed, source: detectSource(trimmed))
+    completions[request.id] = [completion]
+    queue.append(request)
+    if pending == nil { pending = request }
+  }
+
+  private func prepareLanguages(_ codes: [String]) {
+    let samples = ["ja": "こんにちは", "en": "Hello"]
+    for code in codes {
+      nextID += 1
+      let request = (id: nextID, text: samples[code] ?? "Hello", source: code)
+      completions[request.id] = [{ _ in }]
+      queue.append(request)
+      if pending == nil { pending = request }
+    }
+  }
+
+  func complete(id: Int, text: String) {
+    guard let current = pending, current.id == id else { return }
+    let key = ZhSubtitleController.normalize(current.text)
+    if cache[key] == nil {
+      cacheOrder.append(key)
+      if cacheOrder.count > 300 { cache.removeValue(forKey: cacheOrder.removeFirst()) }
+    }
+    cache[key] = text
+    let callbacks = completions.removeValue(forKey: id) ?? []
+    advance()
+    callbacks.forEach { $0(text) }
+  }
+
+  func fail(id: Int) {
+    guard let current = pending, current.id == id else { return }
+    lastFailure = Date()
+    let callbacks = completions.removeValue(forKey: id) ?? []
+    advance()
+    callbacks.forEach { $0(nil) }
+  }
+
+  private func advance() {
+    if !queue.isEmpty { queue.removeFirst() }
+    pending = queue.first
+  }
+
+  private func clearQueue() {
+    queue.removeAll()
+    completions.removeAll()
+    pending = nil
+  }
+
+  private func detectSource(_ text: String) -> String {
+    // 假名出现即日文；否则用语言识别，兜底英文。
+    if text.unicodeScalars.contains(where: { (0x3040...0x30FF).contains($0.value) }) {
+      return "ja"
+    }
+    let recognizer = NLLanguageRecognizer()
+    recognizer.processString(text)
+    let code = recognizer.dominantLanguage?.rawValue ?? "en"
+    let supported: Set<String> = ["en", "ja", "ko", "de", "fr", "es", "it", "pt",
+                                  "ru", "uk", "ar", "hi", "id", "nl", "pl", "th", "tr", "vi"]
+    return supported.contains(code) ? code : "en"
+  }
+
+  static func isMostlyChinese(_ text: String) -> Bool {
+    var han = 0, kana = 0, latin = 0
+    for scalar in text.unicodeScalars {
+      switch scalar.value {
+      case 0x4E00...0x9FFF: han += 1
+      case 0x3040...0x30FF: kana += 1
+      case 0x41...0x5A, 0x61...0x7A: latin += 1
+      default: break
+      }
+    }
+    return han > 0 && kana == 0 && han >= latin
+  }
+
+  static func normalize(_ text: String) -> String {
+    text.lowercased().unicodeScalars.filter {
+      CharacterSet.alphanumerics.contains($0)
+    }.map(String.init).joined()
+  }
+
+  // MARK: OCR 截帧
+  private func startTimer() {
+    guard timer == nil else { return }
+    timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+      self?.tick()
+    }
+  }
+
+  private func stopTimer() {
+    timer?.invalidate()
+    timer = nil
+  }
+
+  private func keyWindow() -> UIWindow? {
+    UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap { $0.windows }
+      .first { $0.isKeyWindow }
+  }
+
+  private func tick() {
+    guard enabled, !externalActive, !ocrBusy,
+          UIApplication.shared.applicationState == .active,
+          let window = keyWindow() else { return }
+    if Date().timeIntervalSince(lastSeen) > 5, overlay?.text != nil,
+       !(overlay?.text?.hasPrefix("中文字幕") ?? false) {
+      hideOverlay()
+      lastCandidate = ""
+    }
+    ocrBusy = true
+    let wasHidden = overlay?.isHidden ?? true
+    overlay?.isHidden = true
+    let renderer = UIGraphicsImageRenderer(size: window.bounds.size)
+    let image = renderer.image { _ in
+      window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+    }
+    overlay?.isHidden = wasHidden
+    guard let cg = image.cgImage else { ocrBusy = false; return }
+    let landscape = window.bounds.width > window.bounds.height
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let candidate = ZhSubtitleController.recognize(cg, landscape: landscape)
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        self.ocrBusy = false
+        guard self.enabled, let candidate = candidate else { return }
+        self.handle(candidate)
+      }
+    }
+  }
+
+  private func handle(_ candidate: String) {
+    if ZhSubtitleController.normalize(candidate) == ZhSubtitleController.normalize(lastCandidate) {
+      lastSeen = Date()
+      return
+    }
+    lastCandidate = candidate
+    lastSeen = Date()
+    if ZhSubtitleController.isMostlyChinese(candidate) {
+      showOverlay(candidate)
+      return
+    }
+    // 先显示原文，译文回来再替换，不闪空白。
+    showOverlay(candidate)
+    if Date().timeIntervalSince(lastFailure) < 30 { return }
+    translate(candidate) { [weak self] text in
+      guard let self = self, self.enabled else { return }
+      guard ZhSubtitleController.normalize(self.lastCandidate)
+              == ZhSubtitleController.normalize(candidate) else { return }
+      if let text = text {
+        self.showOverlay(text)
+        self.lastSeen = Date()
+      }
+    }
+  }
+
+  static func recognize(_ frame: CGImage, landscape: Bool) -> String? {
+    let width = frame.width, height = frame.height
+    guard width > 0, height > 0 else { return nil }
+    // 横屏全屏：字幕在画面底部 45%；竖屏内嵌：视频在上部，取 10%~48%。
+    let crop: CGRect
+    if landscape {
+      crop = CGRect(x: 0, y: Double(height) * 0.55,
+                    width: Double(width), height: Double(height) * 0.45)
+    } else {
+      crop = CGRect(x: 0, y: Double(height) * 0.10,
+                    width: Double(width), height: Double(height) * 0.38)
+    }
+    guard let cropped = frame.cropping(to: crop) else { return nil }
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = true
+    let desired = ["ja-JP", "en-US", "ko-KR", "zh-Hans"]
+    if let supported = try? request.supportedRecognitionLanguages() {
+      let usable = desired.filter { supported.contains($0) }
+      if !usable.isEmpty { request.recognitionLanguages = usable }
+    } else {
+      request.recognitionLanguages = desired
+    }
+    let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
+    do { try handler.perform([request]) } catch { return nil }
+    let lines = (request.results ?? [])
+      .filter { $0.confidence >= 0.4 && $0.boundingBox.height >= 0.025 }
+      .sorted { $0.boundingBox.minY > $1.boundingBox.minY }
+      .compactMap { $0.topCandidates(1).first?.string }
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { line in
+        let letters = line.unicodeScalars.filter {
+          CharacterSet.letters.contains($0)
+        }.count
+        guard letters >= 3, line.count <= 120 else { return false }
+        // 排除时间码/纯数字行
+        if line.range(of: #"^[\d:./\s-]+$"#, options: .regularExpression) != nil {
+          return false
+        }
+        return true
+      }
+    guard !lines.isEmpty else { return nil }
+    // 字幕通常是靠下的一簇；取最后两行拼成一句。
+    return lines.suffix(2).joined(separator: " ")
+  }
+
+  // MARK: 叠加显示
+  private func ensureOverlay() -> UILabel? {
+    guard let window = keyWindow() else { return nil }
+    if let overlay = overlay, overlay.superview === window { return overlay }
+    overlay?.removeFromSuperview()
+    let label = UILabel()
+    label.numberOfLines = 3
+    label.textAlignment = .center
+    label.font = .systemFont(ofSize: 19, weight: .semibold)
+    label.textColor = .white
+    label.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+    label.layer.cornerRadius = 8
+    label.layer.masksToBounds = true
+    label.isUserInteractionEnabled = false
+    window.addSubview(label)
+    overlay = label
+    return label
+  }
+
+  private func layoutOverlay(_ label: UILabel) {
+    guard let window = keyWindow() else { return }
+    let bounds = window.bounds
+    let landscape = bounds.width > bounds.height
+    let maxWidth = min(bounds.width - 32, 760)
+    let size = label.sizeThatFits(CGSize(width: maxWidth - 24, height: 120))
+    let width = min(maxWidth, size.width + 24)
+    let height = size.height + 14
+    let y = landscape
+      ? bounds.height - height - 76
+      : bounds.height * 0.42
+    label.frame = CGRect(x: (bounds.width - width) / 2, y: y,
+                         width: width, height: height)
+    window.bringSubviewToFront(label)
+  }
+
+  private func showOverlay(_ text: String) {
+    guard let label = ensureOverlay() else { return }
+    label.text = text
+    label.isHidden = false
+    layoutOverlay(label)
+  }
+
+  private func showStatus(_ text: String) {
+    showOverlay(text)
+    lastSeen = Date()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+      guard let self = self, self.overlay?.text == text else { return }
+      self.hideOverlay()
+    }
+  }
+
+  private func hideOverlay() {
+    overlay?.isHidden = true
+    overlay?.text = nil
+  }
+
+  private func installHostIfNeeded() {
+    guard host == nil, ZhSubtitleController.supported else { return }
+    if #available(iOS 18.0, *) {
+      let controller = UIHostingController(rootView: ZhSubtitleHost(controller: self))
+      controller.view.backgroundColor = .clear
+      controller.view.isUserInteractionEnabled = false
+      controller.view.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+      host = controller
+      // 挂到根视图控制器上，translationTask 才能工作并弹语言包下载确认。
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, let host = self.host,
+              let window = self.keyWindow(),
+              let root = window.rootViewController,
+              host.parent == nil else { return }
+        root.addChild(host)
+        root.view.addSubview(host.view)
+        host.didMove(toParent: root)
+      }
+    }
+  }
+}
+
+#if canImport(Translation)
+@available(iOS 18.0, *)
+private struct ZhSubtitleHost: View {
+  @ObservedObject var controller: ZhSubtitleController
+  @State private var configuration: TranslationSession.Configuration?
+  @State private var lastSource: String?
+
+  var body: some View {
+    Color.clear
+      .frame(width: 1, height: 1)
+      .translationTask(configuration) { session in
+        guard let pending = controller.pending else { return }
+        do {
+          try await session.prepareTranslation()
+          let response = try await session.translate(pending.text)
+          await MainActor.run {
+            controller.complete(id: pending.id, text: response.targetText)
+          }
+        } catch {
+          await MainActor.run { controller.fail(id: pending.id) }
+        }
+      }
+      .onAppear { syncConfiguration() }
+      .onChange(of: controller.pending?.id) { _ in syncConfiguration() }
+  }
+
+  private func syncConfiguration() {
+
+        guard let pending = controller.pending else { return }
+        if configuration == nil || lastSource != pending.source {
+          lastSource = pending.source
+          configuration = TranslationSession.Configuration(
+            source: Locale.Language(identifier: pending.source),
+            target: Locale.Language(identifier: "zh-Hans"))
+        } else {
+          configuration?.invalidate()
+        }
+  }
+}
+#endif

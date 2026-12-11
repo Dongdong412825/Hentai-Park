@@ -7,6 +7,8 @@ import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import '../../core/localization.dart';
 import '../../core/models.dart';
+import '../../core/settings.dart';
+import '../../engine/platform_bridge.dart';
 import '../../core/timed_subtitles.dart';
 import '../../engine/media_transport_factory.dart';
 import '../../engine/source_manager.dart';
@@ -419,13 +421,63 @@ class _VoiceSubtitlesState extends State<VoiceSubtitles> {
 }
 
 /// 全屏播放保留当前字幕；普通播放页提供完整的同步滚动列表。
-class VoiceSubtitleOverlay extends StatelessWidget {
+/// 开了中文字幕时，外挂字幕文本走苹果离线翻译直译，并暂停 OCR 防双行。
+class VoiceSubtitleOverlay extends StatefulWidget {
   const VoiceSubtitleOverlay({super.key, required this.cues});
   final List<String> cues;
 
   @override
+  State<VoiceSubtitleOverlay> createState() => _VoiceSubtitleOverlayState();
+}
+
+class _VoiceSubtitleOverlayState extends State<VoiceSubtitleOverlay> {
+  String? _translated;
+  String _lastKey = '';
+
+  bool get _zhEnabled => AppSettings.instance.zhSubtitleTranslate;
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(VoiceSubtitleOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _sync();
+  }
+
+  @override
+  void dispose() {
+    unawaited(PlatformBridge.setZhSubtitleExternalActive(false));
+    super.dispose();
+  }
+
+  void _sync() {
+    final key = widget.cues.join('\n');
+    if (key == _lastKey) return;
+    _lastKey = key;
+    _translated = null;
+    if (!_zhEnabled || key.trim().isEmpty) {
+      unawaited(PlatformBridge.setZhSubtitleExternalActive(false));
+      return;
+    }
+    unawaited(PlatformBridge.setZhSubtitleExternalActive(true));
+    unawaited(
+      PlatformBridge.translateZhSubtitle(key).then((value) {
+        if (mounted && _lastKey == key && value != null) {
+          setState(() => _translated = value);
+        }
+      }),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (cues.isEmpty) return const SizedBox.shrink();
+    if (widget.cues.isEmpty) return const SizedBox.shrink();
+    final style = Theme.of(context).textTheme.titleMedium
+        ?.copyWith(color: Colors.white, fontWeight: FontWeight.w600);
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 720),
@@ -439,14 +491,21 @@ class VoiceSubtitleOverlay extends StatelessWidget {
               horizontal: Gap.m,
               vertical: Gap.xs,
             ),
-            child: TranslatedText(
-              cues.join('\n'),
-              textAlign: TextAlign.center,
-              maxLines: 4,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.titleMedium
-                  ?.copyWith(color: Colors.white, fontWeight: FontWeight.w600),
-            ),
+            child: _zhEnabled
+                ? Text(
+                    _translated ?? widget.cues.join('\n'),
+                    textAlign: TextAlign.center,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: style,
+                  )
+                : TranslatedText(
+                    widget.cues.join('\n'),
+                    textAlign: TextAlign.center,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: style,
+                  ),
           ),
         ),
       ),
